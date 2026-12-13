@@ -1,7 +1,13 @@
+import { studentLifecycle } from "./student-management";
+import { attendanceReport } from "./report-endpoint";
 import { getApps, initializeApp } from "firebase-admin/app";
 import { getAuth, type DecodedIdToken } from "firebase-admin/auth";
-import { getFirestore, type Firestore } from "firebase-admin/firestore";
+import { FieldValue, getFirestore, type Firestore } from "firebase-admin/firestore";
 import { onRequest } from "firebase-functions/v2/https";
+import { createProjection, revokeProjection, teacherCredential, useProjection } from "./projection";
+import { recordAttendance } from "./attendance";
+import { academicRelationships } from "./academics";
+import { startSession, closeSession, teacherSessionState } from "./sessions";
 import {
     accountPolicy,
     assertDemoEnvironment,
@@ -35,6 +41,9 @@ function post(operation: (db: Firestore, caller: Caller, body: unknown) => Promi
             let email: string | undefined;
             try {
                 token = await auth.verifyIdToken(bearer, true);
+                if (token.uid.includes("/") || token.uid === "." || token.uid === "..") {
+                    throw new Error("invalid uid");
+                }
                 const account = await auth.getUser(token.uid);
                 if (account.disabled) throw new Error("disabled");
                 email = account.email;
@@ -49,7 +58,7 @@ function post(operation: (db: Firestore, caller: Caller, body: unknown) => Promi
             if (error instanceof RequestError) {
                 response.status(error.status).json({ error: error.code });
             } else {
-                console.error("Attendify request failed");
+                console.error({ event: "attendify_request_failed", operation: operation.name || "account" });
                 response.status(500).json({ error: "internal_error" });
             }
         }
@@ -94,32 +103,59 @@ export const registerStudent = post(async (db, { token, email }, input) => {
             }
             throw new RequestError(409, "profile_conflict");
         }
-        if (!dept.exists) throw new RequestError(400, "unknown_department");
+        if (!dept.exists || dept.get("id") !== student.departmentId || dept.get("status") === "archived" ||
+            typeof dept.get("name") !== "string" || !dept.get("name").trim()) {
+            throw new RequestError(400, "unknown_department");
+        }
         const matchingStudents = await transaction.get(db.collection("students").where("studentId", "==", student.studentId).limit(1));
         if (reserved.exists || !matchingStudents.empty) throw new RequestError(409, "student_id_in_use");
 
-        transaction.create(userRef, { id: token.uid, name, email, role: "student", status: "pending" });
-        transaction.create(studentRef, { ...student, userId: token.uid });
-        transaction.create(reservation, { uid: token.uid });
+        const createdAt = FieldValue.serverTimestamp();
+        transaction.create(userRef, { id: token.uid, name, email, role: "student", status: "pending", createdAt });
+        transaction.create(studentRef, { ...student, userId: token.uid, createdAt });
+        transaction.create(reservation, { uid: token.uid, createdAt });
         return { uid: token.uid, status: "pending" };
     });
 });
 
-export const approveStudent = post(async (db, { token }, input) => {
+export const manageStudentLifecycle = post((db, { token }, input) =>
+    studentLifecycle(db, getAuth(), token.uid, input));
+
+export const approveStudent = post((db, { token }, input) => {
     const body = objectInput(input, ["studentUid"]);
-    const targetUid = documentId(body.studentUid);
+    return studentLifecycle(db, getAuth(), token.uid, { studentUid: body.studentUid, action: "approve" });
+});
+
+// Rejection and deactivation retain the account, academic reservation and attendance history.
+export const deactivateAccount = post(async (db, { token }, input) => {
+    const body = objectInput(input, ["targetUid", "expectedStatus"]);
+    const targetUid = documentId(body.targetUid);
+    const expected = body.expectedStatus;
+    if (expected !== "active" && expected !== "pending") {
+        throw new RequestError(400, "invalid_input");
+    }
+
+    const targetProfile = await db.doc(`users/${targetUid}`).get();
+    if (targetProfile.get("role") === "student") {
+        return studentLifecycle(db, getAuth(), token.uid, {
+            studentUid: targetUid, action: expected === "pending" ? "reject" : "deactivate",
+        });
+    }
+
     const actor = db.doc(`users/${token.uid}`);
     const target = db.doc(`users/${targetUid}`);
-    const student = db.doc(`students/${targetUid}`);
     return db.runTransaction(async transaction => {
-        const [admin, account, profile] = await transaction.getAll(actor, target, student);
-        requireActive(admin?.data(), token.uid, ["admin"]);
-        const policy = accountPolicy(account?.data(), targetUid);
-        if (policy.role !== "student" || policy.status === "inactive" || profile?.data()?.userId !== targetUid) {
-            throw new RequestError(409, "student_not_approvable");
+        requireActive((await transaction.get(actor)).data(), token.uid, ["admin"]);
+        if (token.uid === targetUid) throw new RequestError(403, "permission_denied");
+        const policy = accountPolicy((await transaction.get(target)).data(), targetUid);
+        if (policy.role === "admin" || (expected === "pending" && policy.role !== "student")) {
+            throw new RequestError(403, "permission_denied");
         }
-        if (policy.status === "pending") transaction.update(target, { status: "active" });
-        return { uid: targetUid, status: "active" };
+        if (policy.status === "inactive") return { uid: targetUid, status: "inactive" };
+        if (policy.status !== expected) throw new RequestError(409, "account_status_conflict");
+
+        transaction.update(target, { status: "inactive", statusChangedAt: FieldValue.serverTimestamp() });
+        return { uid: targetUid, status: "inactive" };
     });
 });
 
@@ -136,10 +172,51 @@ export const registrationDepartments = onRequest({ region: "us-central1" }, asyn
         const departments = await getFirestore(app).collection("departments").get();
         response.json({ departments: departments.docs.flatMap(doc => {
             const name: unknown = doc.get("name");
-            return typeof name === "string" ? [{ id: doc.id, name }] : [];
+            return typeof name === "string" && doc.get("status") !== "archived" ? [{ id: doc.id, name }] : [];
         }) });
     } catch (error) {
         if (error instanceof RequestError) response.status(error.status).json({ error: error.code });
         else response.status(500).json({ error: "internal_error" });
     }
 });
+
+export const startAttendanceSession = post((db, { token }, body) => startSession(db, token.uid, body));
+export const closeAttendanceSession = post((db, { token }, body) => closeSession(db, token.uid, body));
+export const attendanceSessionState = post((db, { token }, body) => teacherSessionState(db, token.uid, body));
+
+export const academicContext = post((db, { token }, body) => academicRelationships(db, token.uid, body));
+
+export const recordStudentAttendance = post((db, { token }, body) => recordAttendance(db, token.uid, body));
+
+export const readAttendanceReport = post((db, { token }, body) => attendanceReport(db, token.uid, body));
+
+
+export const attendanceDisplayCredential = post((db, { token }, body) => teacherCredential(db, token.uid, body));
+export const createAttendanceProjection = post((db, { token }, body) => createProjection(db, token.uid, body));
+export const revokeAttendanceProjection = post((db, { token }, body) => revokeProjection(db, token.uid, body));
+
+function projectionOperation(action: "pair" | "read") {
+    return onRequest({ region: "us-central1" }, async (request, response) => {
+        response.set("Cache-Control", "no-store");
+        try {
+            assertDemoEnvironment(process.env);
+            if (request.method !== "POST") {
+                response.set("Allow", "POST");
+                throw new RequestError(405, "method_not_allowed");
+            }
+            if (!request.is("application/json") || request.rawBody.length > 1024) {
+                throw new RequestError(400, "invalid_input");
+            }
+            const app = getApps()[0] ?? initializeApp({ projectId: "demo-attendify" });
+            response.json(await useProjection(getFirestore(app), getAuth(app), request.body, action));
+        } catch (error) {
+            if (error instanceof RequestError) response.status(error.status).json({ error: error.code });
+            else {
+                console.error({ event: "attendify_projection_failed", action });
+                response.status(500).json({ error: "service_unavailable" });
+            }
+        }
+    });
+}
+export const exchangeAttendanceProjection = projectionOperation("pair");
+export const readAttendanceProjection = projectionOperation("read");
