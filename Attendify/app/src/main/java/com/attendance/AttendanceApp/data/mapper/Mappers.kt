@@ -60,6 +60,7 @@ fun Attendance.toEntity(): AttendanceEntity = AttendanceEntity(
 )
 
 fun AttendanceDto.toDomain(): Attendance {
+    require(studentUid == null || studentUid == studentId) { "Conflicting attendance student identity" }
     require(id.isNotBlank() && studentId.isNotBlank() && sessionId.isNotBlank() && timestamp > 0) {
         "Attendance record has missing or invalid required fields"
     }
@@ -68,7 +69,8 @@ fun AttendanceDto.toDomain(): Attendance {
         studentId = studentId,
         sessionId = sessionId,
         status = parseEnum(AttendanceStatus.entries, status),
-        timestamp = timestamp
+        timestamp = timestamp,
+        courseId = courseId
     )
 }
 
@@ -108,7 +110,11 @@ fun SessionDto.toDomain(): Session = Session(
     date = date,
     isActive = isActive,
     durationMinutes = durationMinutes,
-    maxStudents = maxStudents
+    maxStudents = maxStudents,
+    teacherUid = teacherUid,
+    expiresAt = expiresAt,
+    status = status?.let(SessionStatus::valueOf),
+    courseId = courseId
 )
 
 fun Session.toDto(): SessionDto = SessionDto(
@@ -118,7 +124,11 @@ fun Session.toDto(): SessionDto = SessionDto(
     date = date,
     isActive = isActive,
     durationMinutes = durationMinutes,
-    maxStudents = maxStudents
+    maxStudents = maxStudents,
+    teacherUid = teacherUid,
+    expiresAt = expiresAt,
+    status = status?.name,
+    courseId = courseId
 )
 
 // --- Course Mappers ---
@@ -262,17 +272,22 @@ fun Schedule.toEntity(): ScheduleEntity = ScheduleEntity(
     endTime = endTime
 )
 
-fun ScheduleDto.toDomain(): Schedule = Schedule(
-    scheduleId = scheduleId,
-    courseId = courseId,
-    teacherId = teacherId,
-    departmentId = departmentId,
-    year = year,
-    semester = semester,
-    dayOfWeek = dayOfWeek,
-    startTime = startTime,
-    endTime = endTime
-)
+fun ScheduleDto.toDomain(): Schedule {
+    require(teacherUid == null || teacherUid == teacherId) { "Conflicting schedule teacher identity" }
+    return Schedule(
+        scheduleId = scheduleId,
+        courseId = courseId,
+        teacherId = teacherId,
+        departmentId = departmentId,
+        year = year,
+        semester = semester,
+        dayOfWeek = dayOfWeek,
+        startTime = startTime,
+        endTime = endTime,
+        academicPeriodId = academicPeriodId,
+        sectionId = sectionId
+    )
+}
 
 fun Schedule.toDto(): ScheduleDto = ScheduleDto(
     scheduleId = scheduleId,

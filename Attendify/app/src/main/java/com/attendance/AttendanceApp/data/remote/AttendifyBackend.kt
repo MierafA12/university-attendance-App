@@ -9,6 +9,11 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
+internal class AttendanceBackendRejection(val code: String?) : RuntimeException()
+
+private val typedOperations = setOf("recordStudentAttendance", "readAttendanceReport",
+    "attendanceDisplayCredential", "createAttendanceProjection", "revokeAttendanceProjection")
+
 internal suspend fun callDemoBackend(
     operation: String,
     caller: FirebaseUser? = null,
@@ -31,11 +36,32 @@ internal suspend fun callDemoBackend(
                 connection.doOutput = true
                 connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             }
-            when (connection.responseCode) {
+            val status = connection.responseCode
+            if (operation in typedOperations && status != 200) {
+                throw AttendanceBackendRejection(connection.backendError())
+            }
+            when (status) {
                 200 -> JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
-                400 -> error("Check the submitted information.")
-                401, 403 -> error("Your account cannot perform this operation.")
-                409 -> error("The account or student identifier is already in use.")
+                400 -> when (connection.backendError()) {
+                    "invalid_duration" -> error("Choose a duration from 1 to 120 minutes.")
+                    "invalid_capacity" -> error("Choose a capacity from 0 to 200 students.")
+                    else -> error("Check the submitted information.")
+                }
+                401, 403 -> when (connection.backendError()) {
+                    "teaching_assignment_required" -> error("An active teaching assignment is required for this schedule.")
+                    else -> error("Your account cannot perform this operation.")
+                }
+                404 -> error("The requested resource is unavailable.")
+                409 -> when (connection.backendError()) {
+                    "session_already_active" -> error("This schedule already has an active session.")
+                    "session_request_conflict" -> error("This session request has already been used with different settings.")
+                    "session_unavailable", "invalid_schedule_relationship", "invalid_schedule_time", "academic_period_unavailable" ->
+                        error("The session or its schedule is unavailable.")
+                    "academic_relationship_unavailable" -> error("The academic relationship is unavailable.")
+                    "account_status_conflict", "student_not_approvable" ->
+                        error("The account status has changed. Refresh and try again.")
+                    else -> error("The account or student identifier is already in use.")
+                }
                 else -> error("The local backend is temporarily unavailable.")
             }
         } finally {
@@ -43,3 +69,6 @@ internal suspend fun callDemoBackend(
         }
     }
 }
+
+private fun HttpURLConnection.backendError(): String? =
+    errorStream?.bufferedReader()?.use { runCatching { JSONObject(it.readText()).optString("error") }.getOrNull() }
