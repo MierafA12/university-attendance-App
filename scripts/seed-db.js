@@ -26,6 +26,9 @@ const isDryRun = !isConfirm || args.includes('--dry-run');
 const DEPARTMENT = {
   id: 'dept_se',
   name: 'Software Engineering',
+  code: 'SE',
+  status: 'active',
+  academicVersion: 1,
 };
 
 const COURSES = [
@@ -130,17 +133,21 @@ async function main() {
 
   // 2. Courses
   for (const course of COURSES) {
-    await ensureDoc(db, 'courses', course.id, course, stats);
+    await ensureDoc(db, 'courses', course.id, {
+      ...course, code: course.id.replace('course_se_', 'SE'), credits: 3,
+      sectionRequired: true, status: 'active', academicVersion: 1,
+    }, stats);
   }
 
   const accountFixtures = [
     { name: 'Demo Administrator', email: 'admin@attendify.test', role: 'admin', status: 'active' },
     { name: 'Pending Student', email: 'pending@attendify.test', role: 'student', status: 'pending', studentId: 'DEMO-PENDING' },
+    { name: 'Rejected Student', email: 'rejected@attendify.test', role: 'student', status: 'inactive', studentId: 'DEMO-REJECTED', lastStudentAction: 'reject' },
     { name: 'Inactive Student', email: 'inactive@attendify.test', role: 'student', status: 'inactive', studentId: 'DEMO-INACTIVE' },
   ];
-  for (const { name, email, role, status, studentId } of accountFixtures) {
+  for (const { name, email, role, status, studentId, lastStudentAction } of accountFixtures) {
     const uid = await ensureAuthUser(auth, email, name, role, stats, credentialsList);
-    await ensureDoc(db, 'users', uid, { id: uid, name, email, role, status }, stats);
+    await ensureDoc(db, 'users', uid, { id: uid, name, email, role, status, ...(lastStudentAction ? { lastStudentAction } : {}) }, stats);
     if (studentId) {
       await ensureDoc(db, 'students', uid, {
         userId: uid, studentId, departmentId: DEPARTMENT.id, year: '4', semester: '1',
@@ -161,7 +168,7 @@ async function main() {
       status: 'active',
     }, stats);
     await ensureDoc(db, 'teachers', uid, {
-      teacherId: uid,
+      teacherId: `STAFF-${t.key.toUpperCase()}`,
       userId: uid,
       departmentId: DEPARTMENT.id,
       specialization: t.specialization,
@@ -189,18 +196,58 @@ async function main() {
     }, stats);
   }
 
+  // Versioned academic fixtures. Existing records are never replaced or re-parented.
+  const yearId = 'demo_academic_year';
+  const semesterId = 'demo_semester';
+  const periodId = 'demo_academic_period';
+  const startYear = new Date().getUTCFullYear();
+  const startsOn = `${startYear}-01-01`;
+  const endsOn = `${startYear + 1}-07-01`;
+  const window = { startsOn, endsOn, startsAt: Date.parse(startsOn), endsAt: Date.parse(endsOn) };
+  const metadata = { academicVersion: 1, createdByUid: 'demo_seed', createdAt: new Date() };
+  await ensureDoc(db, 'academic_years', yearId, { id: yearId, code: 'DEMO-YEAR', name: 'Demo academic year', ...window, ...metadata, status: 'active' }, stats);
+  await ensureDoc(db, 'semesters', semesterId, { id: semesterId, code: 'DEMO-SEM1', name: 'Demo semester', ...metadata, status: 'active' }, stats);
+  if (isDryRun) {
+    await ensureDoc(db, 'academic_periods', periodId, {}, stats);
+  } else {
+    const period = db.doc(`academic_periods/${periodId}`);
+    const slot = db.doc('academic_control/active_period');
+    const created = await db.runTransaction(async transaction => {
+      const [prior, current] = await transaction.getAll(period, slot);
+      if (prior.exists) return false;
+      transaction.create(period, { id: periodId, yearId, semesterId, name: 'Demo academic period', ...window, ...metadata, status: current.exists ? 'draft' : 'active' });
+      if (!current.exists) transaction.create(slot, { periodId });
+      return true;
+    });
+    stats[created ? 'created' : 'skipped']++;
+  }
+  const academicKey = (...scope) => crypto.createHash('sha256').update(JSON.stringify(scope)).digest('hex');
   // 5. Schedules
   for (const sch of SCHEDULE_TEMPLATES) {
+    const sectionId = `demo_section_${sch.courseId}`;
+    const scope = { courseId: sch.courseId, academicPeriodId: periodId, departmentId: DEPARTMENT.id, year: '4', semester: '1' };
+    await ensureDoc(db, 'course_sections', sectionId, { ...scope, ...metadata, id: sectionId, code: 'A', name: 'Section A', status: 'active' }, stats);
+    const teacherUid = teacherUids[sch.teacherKey];
+    const assignmentId = academicKey(teacherUid, sch.courseId, periodId, sectionId);
+    await ensureDoc(db, 'teacher_course_assignments', assignmentId, { ...scope, ...metadata, id: assignmentId, sectionId, teacherUid, status: 'active', note: '' }, stats);
+    for (const studentUid of Object.values(studentUids)) {
+      const id = academicKey(studentUid, sch.courseId, periodId);
+      await ensureDoc(db, 'student_course_enrollments', id, { ...scope, ...metadata, id, sectionId, studentUid, status: studentUid === studentUids.s10 && sch.courseId === 'course_se_406' ? 'withdrawn' : 'active', note: '' }, stats);
+    }
     await ensureDoc(db, 'schedules', sch.scheduleId, {
       scheduleId: sch.scheduleId,
+      academicPeriodId: periodId,
+      sectionId,
       courseId: sch.courseId,
       teacherId: teacherUids[sch.teacherKey],
+      teacherUid: teacherUids[sch.teacherKey],
       departmentId: DEPARTMENT.id,
       year: '4',
       semester: '1',
       dayOfWeek: sch.dayOfWeek,
       startTime: sch.startTime,
       endTime: sch.endTime,
+      scheduleVersion: 1, status: 'active', revision: 0, timeZone: 'Africa/Addis_Ababa',
     }, stats);
   }
 
@@ -216,8 +263,18 @@ async function main() {
     await ensureDoc(db, 'attendance_sessions', sessionId, {
       sessionId,
       scheduleId: sch.scheduleId,
+      teacherUid: teacherUids[sch.teacherKey],
+      lifecycleVersion: 1,
+      courseId: sch.courseId,
+      departmentId: DEPARTMENT.id,
+      year: '4',
+      semester: '1',
       qrCode: `ATTENDIFY:${sessionId}`,
       date: sessionDate,
+      createdAt: sessionDate,
+      startedAt: sessionDate,
+      expiresAt: sessionDate + 15 * 60_000,
+      status: 'expired',
       isActive: false,
       durationMinutes: 15,
       maxStudents: 50,
@@ -235,11 +292,56 @@ async function main() {
       await ensureDoc(db, 'attendance_records', recId, {
         id: recId,
         studentId: studentUid,
+        studentUid,
         sessionId,
         status,
         timestamp: sessionDate + (j + 1) * 30000,
       }, stats);
     }
+  }
+
+  // Demo-only recording fixtures use a dedicated schedule, leaving teacher 1 free for connected tests.
+  const template = SCHEDULE_TEMPLATES.find(schedule => schedule.teacherKey === 't2');
+  const fixtureScheduleId = 'zz_demo_attendance_recording';
+  const teacherUid = teacherUids[template.teacherKey];
+  const scope = {
+    scheduleId: fixtureScheduleId, teacherUid, courseId: template.courseId, departmentId: DEPARTMENT.id,
+    year: '4', semester: '1', academicPeriodId: periodId, sectionId: `demo_section_${template.courseId}`,
+  };
+  await ensureDoc(db, 'schedules', fixtureScheduleId, {
+    ...scope, teacherId: teacherUid, dayOfWeek: template.dayOfWeek, startTime: template.startTime, endTime: template.endTime,
+  }, stats);
+  for (const status of ['active', 'closed', 'expired']) {
+    const sessionId = `demo_recording_${status}`;
+    const session = db.doc(`attendance_sessions/${sessionId}`);
+    const credential = db.doc(`attendance_credentials/${sessionId}`);
+    const slot = db.doc(`attendance_session_slots/${fixtureScheduleId}`);
+    const token = crypto.randomBytes(24).toString('base64url');
+    const startedAt = status === 'expired' ? now - 7_200_000 : now;
+    const active = status === 'active';
+    if (isDryRun) {
+      await ensureDoc(db, 'attendance_sessions', sessionId, {}, stats);
+      await ensureDoc(db, 'attendance_credentials', sessionId, {}, stats);
+      continue;
+    }
+    const created = await db.runTransaction(async tx => {
+      const [prior, priorCredential, current] = await tx.getAll(session, credential, slot);
+      if (prior.exists) return 0;
+      if (priorCredential.exists || (active && current.exists)) throw new Error('Existing recording fixture needs review');
+      tx.create(session, {
+        ...scope, sessionId, lifecycleVersion: 1, recordingVersion: 1, date: startedAt,
+        createdAt: startedAt, startedAt, expiresAt: startedAt + 3_600_000, status,
+        isActive: active, durationMinutes: 60, maxStudents: 2, attendanceCount: 0,
+        ...(status === 'closed' ? { closedAt: now, closedByUid: teacherUid } : {}),
+      });
+      tx.create(credential, {
+        version: 2, sessionId, generation: 1, token, issuedAt: startedAt, expiresAt: startedAt + 45_000,
+      });
+      if (active) tx.create(slot, { sessionId });
+      return active ? 3 : 2;
+    });
+    if (created) stats.created += created;
+    else stats.skipped += active ? 3 : 2;
   }
 
   // 8. Sample Notifications

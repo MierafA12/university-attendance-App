@@ -1,122 +1,148 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-
-    function isSignedIn() {
+    function signedIn() {
       return request.auth != null;
     }
 
-    function userDoc() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    function userPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
     }
 
-    function isActiveUser() {
-      return isSignedIn() && userDoc().status == 'active';
+    function activeRole(roles) {
+      return signedIn() && exists(userPath()) &&
+        get(userPath()).data.id == request.auth.uid &&
+        get(userPath()).data.status == 'active' &&
+        get(userPath()).data.role in roles;
     }
 
-    function isAdmin() {
-      return isActiveUser() && userDoc().role == 'admin';
+    function admin() {
+      return activeRole(['admin']);
     }
 
-    function isTeacher() {
-      return isActiveUser() && userDoc().role == 'teacher';
+    function self(uid) {
+      return signedIn() && request.auth.uid == uid;
     }
 
-    function isStudent() {
-      return isActiveUser() && userDoc().role == 'student';
+    function studentCohort(schedule) {
+      let path = /databases/$(database)/documents/students/$(request.auth.uid);
+      return exists(path) && get(path).data.userId == request.auth.uid &&
+        schedule.departmentId == get(path).data.departmentId &&
+        schedule.year == get(path).data.year &&
+        schedule.semester == get(path).data.semester;
     }
 
-    // Users collection:
-    // - Admins can read/write all user profiles
-    // - Users can read their own profile
-    // - Self-registration allowed only as 'student' with 'pending' status (prevents privilege escalation)
-    match /users/{userId} {
-      allow read: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
-      allow create: if isAdmin() || (
-        isSignedIn() &&
-        request.auth.uid == userId &&
-        request.resource.data.role == 'student' &&
-        request.resource.data.status == 'pending'
-      );
-      allow update: if isAdmin() || (
-        isSignedIn() &&
-        request.auth.uid == userId &&
-        request.resource.data.role == resource.data.role &&
-        request.resource.data.status == resource.data.status
-      );
-      allow delete: if isAdmin();
+    function teacherDepartment(course) {
+      let path = /databases/$(database)/documents/teachers/$(request.auth.uid);
+      return exists(path) && get(path).data.userId == request.auth.uid &&
+        get(path).data.departmentId is string &&
+        course.departmentId == get(path).data.departmentId;
     }
 
-    // Students collection:
-    // - Admins can read/write all
-    // - Teachers can read students (for attendance lists)
-    // - Students can read/create their own student profile
-    match /students/{studentUid} {
-      allow read: if isAdmin() || isTeacher() || (isSignedIn() && request.auth.uid == studentUid);
-      allow create: if isAdmin() || (isSignedIn() && request.auth.uid == studentUid);
-      allow update, delete: if isAdmin();
+    function ownsAttendanceSession(sessionId) {
+      let path = /databases/$(database)/documents/attendance_sessions/$(sessionId);
+      return exists(path) && get(path).data.lifecycleVersion == 1 && get(path).data.teacherUid == request.auth.uid;
     }
 
-    // Teachers collection:
-    // - Admins can read/write all
-    // - Active users can read teacher profiles (needed for schedule display)
-    match /teachers/{teacherUid} {
-      allow read: if isActiveUser();
-      allow write: if isAdmin();
+    match /users/{uid} {
+      allow get: if admin() || (self(uid) && (
+        !exists(userPath()) ||
+        (resource.data.id == uid && resource.data.role in ['admin', 'teacher', 'student'] &&
+          resource.data.status in ['active', 'pending', 'inactive'])
+      ));
+      allow list: if admin();
+      allow update: if self(uid) && activeRole(['admin', 'teacher', 'student']) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name']) &&
+        request.resource.data.name is string &&
+        request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 120;
     }
 
-    // Departments & Courses:
-    // - Anyone signed in (including pending registration) can read departments/courses
-    // - Only Admins can write
-    match /departments/{deptId} {
-      allow read: if isSignedIn();
-      allow write: if isAdmin();
+    match /students/{uid} {
+      allow get: if admin() || (self(uid) && activeRole(['student']));
+      allow list: if admin();
+    }
+
+    match /teachers/{uid} {
+      allow get: if admin() || (self(uid) && activeRole(['teacher']));
+      allow list: if admin();
+    }
+
+    match /departments/{departmentId} {
+      allow read: if activeRole(['admin', 'teacher', 'student']);
     }
 
     match /courses/{courseId} {
-      allow read: if isSignedIn();
-      allow write: if isAdmin();
+      allow read: if admin() ||
+        (activeRole(['teacher']) && teacherDepartment(resource.data)) ||
+        (activeRole(['student']) && studentCohort(resource.data));
     }
 
-    // Schedules:
-    // - Active users can read schedules
-    // - Only Admins can write schedules
+    match /{catalog}/{id} {
+      allow read: if catalog in ['academic_years', 'semesters', 'academic_periods', 'course_sections'] && admin();
+    }
+
+    match /student_course_enrollments/{id} {
+      allow read: if admin() ||
+        (activeRole(['student']) && resource.data.studentUid == request.auth.uid);
+    }
+
+    match /teacher_course_assignments/{id} {
+      allow read: if admin() ||
+        (activeRole(['teacher']) && resource.data.teacherUid == request.auth.uid);
+    }
+
     match /schedules/{scheduleId} {
-      allow read: if isActiveUser();
-      allow write: if isAdmin();
+      allow read: if admin() ||
+        (activeRole(['teacher']) && resource.data.teacherUid == request.auth.uid) ||
+        (activeRole(['student']) && studentCohort(resource.data));
     }
 
-    // Attendance Sessions:
-    // - Active users (teachers & students) can read sessions
-    // - Teachers and Admins can create/update sessions; only Admins can delete
+    match /attendance_projections/{sessionId} {
+      allow read, write: if false;
+    }
+
+    match /attendance_receipt_proofs/{recordId} {
+      allow read, write: if false;
+    }
+
+    match /attendance_credentials/{sessionId} {
+      allow read, write: if false;
+    }
+
     match /attendance_sessions/{sessionId} {
-      allow read: if isActiveUser();
-      allow create, update: if isAdmin() || isTeacher();
-      allow delete: if isAdmin();
+      allow read: if admin() ||
+        (activeRole(['teacher']) && resource.data.lifecycleVersion == 1 &&
+          resource.data.teacherUid == request.auth.uid);
     }
 
-    // Attendance Records:
-    // - Admins and Teachers can read all records
-    // - Students can read their own records
-    // - Students can create their own Present record; Teachers/Admins can create/update
     match /attendance_records/{recordId} {
-      allow read: if isAdmin() || isTeacher() || (isStudent() && resource.data.studentId == request.auth.uid);
-      allow create: if isAdmin() || isTeacher() || (
-        isStudent() &&
-        request.resource.data.studentId == request.auth.uid &&
-        request.resource.data.status == 'Present'
-      );
-      allow update: if isAdmin() || isTeacher();
-      allow delete: if isAdmin();
+      allow read: if admin() ||
+        (activeRole(['teacher']) && ownsAttendanceSession(resource.data.sessionId)) ||
+        (activeRole(['student']) && resource.data.studentUid == request.auth.uid);
     }
 
-    // Notifications:
-    // - Users can read/update (mark as read) their own notifications
-    // - Admins and Teachers can create notifications
     match /notifications/{notificationId} {
-      allow read, update: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if isAdmin() || isTeacher();
-      allow delete: if isAdmin();
+      allow read: if admin() ||
+        (activeRole(['teacher', 'student']) && resource.data.userId == request.auth.uid);
+      allow update: if activeRole(['admin', 'teacher', 'student']) &&
+        resource.data.userId == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead']) &&
+        request.resource.data.isRead == true;
+    }
+
+    match /teacher_provisioning/{jobId} {
+      allow read, write: if false;
+    }
+
+    match /teacher_identity_keys/{keyId} {
+      allow read, write: if false;
+    }
+
+    match /attendance_corrections/{id} { allow read, write: if false; }
+    match /schedule_locks/{id} { allow read, write: if false; }
+
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }
