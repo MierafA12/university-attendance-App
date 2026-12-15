@@ -1,15 +1,20 @@
 package com.attendance.attendanceapp.ui.screens.teacher
 
+import android.os.SystemClock
 import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.attendance.attendanceapp.domain.model.*
+import kotlinx.coroutines.channels.ReceiveChannel
 import com.attendance.attendanceapp.domain.repository.AcademicRepository
 import com.attendance.attendanceapp.domain.repository.AttendanceRepository
 import com.attendance.attendanceapp.domain.repository.UserRepository
-import com.google.firebase.auth.FirebaseAuth
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
+import com.attendance.attendanceapp.ui.screens.common.ReportLoader
+import java.io.IOException
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.*
@@ -25,10 +30,20 @@ class TeacherViewModel(
     private val _uiState = mutableStateOf<TeacherUiState>(TeacherUiState.Idle)
     val uiState: State<TeacherUiState> = _uiState
 
-    private val currentUserId = FirebaseAuth.getInstance().currentUser?.uid ?: ""
+    private val authUid: StateFlow<String?> = userRepository.observeAuthUid()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    val currentUser: StateFlow<User?> = userRepository.getUserById(currentUserId)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    val currentUser: StateFlow<User?> = authUid.flatMapLatest { uid ->
+        if (uid.isNullOrBlank()) flowOf(null) else userRepository.getUserById(uid)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val reportLoader = ReportLoader(attendanceRepository)
+    val attendanceReport = authUid.flatMapLatest { uid ->
+        if (uid.isNullOrBlank()) flowOf(AttendanceReportState.Unavailable("Sign in to view attendance reports."))
+        else reportLoader.reports
+    }.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), AttendanceReportState.Loading
+    )
 
     val departments: StateFlow<List<Department>> = academicRepository.getAllDepartments()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -36,8 +51,11 @@ class TeacherViewModel(
     val courses: StateFlow<List<Course>> = academicRepository.getAllCourses()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val teacherSchedules: StateFlow<List<Schedule>> = academicRepository.getSchedulesByTeacher(currentUserId)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val scheduleSyncError = academicRepository.scheduleSyncError
+
+    val teacherSchedules: StateFlow<List<Schedule>> = authUid.flatMapLatest { uid ->
+        if (uid.isNullOrBlank()) flowOf(emptyList()) else academicRepository.getSchedulesByTeacher(uid)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val schedulesWithDetails: StateFlow<List<ScheduleWithDetails>> = combine(
         teacherSchedules,
@@ -68,255 +86,107 @@ class TeacherViewModel(
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val allAttendance: StateFlow<List<Attendance>> = attendanceRepository.getAllAttendance()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private val sessionRefresh = MutableStateFlow(0)
 
-    val allSessions: StateFlow<List<Session>> = attendanceRepository.getAllSessions()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val liveSessions = observeSessions(null)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), TeacherSessions.Loading)
 
-    private val _selectedCourseId = MutableStateFlow("")
-    val selectedCourseId: StateFlow<String> = _selectedCourseId.asStateFlow()
-
-    fun setCourseFilter(courseId: String) {
-        _selectedCourseId.value = courseId
-    }
-
-    val studentReports: StateFlow<List<StudentReportItem>> = combine(
-        userRepository.getUsersByRole(Role.student),
-        userRepository.getAllStudentProfiles(),
-        attendanceRepository.getAllSessions(),
-        attendanceRepository.getAllAttendance(),
-        combine(teacherSchedules, _selectedCourseId, departments) { s, c, d -> Triple(s, c, d) }
-    ) { users, studentProfiles, sessions, attendances, filterTriple ->
-        val (schedules, courseFilter, deptList) = filterTriple
-        val teacherScheduleIds = schedules.map { it.scheduleId }.toSet()
-        val teacherSessions = sessions.filter { it.scheduleId in teacherScheduleIds }
-
-        users.mapNotNull { user ->
-            val profile = studentProfiles.find { it.userId == user.id } ?: return@mapNotNull null
-            
-            val studentYear = profile.year.filter { it.isDigit() }
-            val studentSem = profile.semester.filter { it.isDigit() }
-            val studentDeptId = profile.departmentId?.trim() ?: ""
-
-            // Filter sessions that are relevant to this student's profile AND the teacher's schedules
-            val studentRelevantSessions = teacherSessions.filter { session ->
-                val schedule = schedules.find { it.scheduleId == session.scheduleId } ?: return@filter false
-                val matchesCourse = courseFilter.isEmpty() || schedule.courseId == courseFilter
-                
-                // 1. Normalize strings for flexible matching (e.g. "4" matches "Year 4")
-                val scheduleYear = schedule.year.filter { it.isDigit() }
-                val scheduleSem = schedule.semester.filter { it.isDigit() }
-                val scheduleDeptId = schedule.departmentId.trim()
-
-                val yearMatch = studentYear == scheduleYear || profile.year.trim().equals(schedule.year.trim(), ignoreCase = true)
-                val semMatch = studentSem == scheduleSem || profile.semester.trim().equals(schedule.semester.trim(), ignoreCase = true)
-                
-                // 2. Robust Department Matching (ID or Name)
-                val deptMatch = if (studentDeptId.isEmpty()) false 
-                else {
-                    scheduleDeptId.equals(studentDeptId, ignoreCase = true) || 
-                    deptList.find { it.id == scheduleDeptId }?.name?.equals(studentDeptId, ignoreCase = true) == true ||
-                    deptList.find { it.id == studentDeptId }?.name?.equals(scheduleDeptId, ignoreCase = true) == true
-                }
-
-                yearMatch && semMatch && deptMatch && matchesCourse
-            }
-            
-            val totalSessions = studentRelevantSessions.size
-            // If filtering by course, only show students who have at least one session in that course
-            if (courseFilter.isNotEmpty() && totalSessions == 0) return@mapNotNull null
-            
-            val sessionIds = studentRelevantSessions.map { it.id }.toSet()
-            
-            // Check for both Firebase UID and Student ID to handle legacy or mixed records
-            val studentIds = studentProfiles.attendanceReferences(user.id)
-            // Count specific statuses
-            val studentAttendanceRecords = attendances.filter { it.studentId in studentIds && it.sessionId in sessionIds }
-                .latestBySession()
-            val presentCount = studentAttendanceRecords.count { it.status == AttendanceStatus.Present }
-            val permissionCount = studentAttendanceRecords.count { it.status == AttendanceStatus.Permission }
-            
-            // "Permission attendance ignored": subtract permission sessions from the total denominator
-            val effectiveTotalSessions = totalSessions - permissionCount
-            
-            val percentage = if (effectiveTotalSessions > 0) {
-                (presentCount.toFloat() / effectiveTotalSessions.toFloat()) * 100f
+    fun observeSessions(sessionId: String?): Flow<TeacherSessions> =
+        combine(authUid, sessionRefresh) { uid, _ -> uid }.flatMapLatest<String?, TeacherSessions> { uid ->
+            if (uid.isNullOrBlank()) {
+                flowOf<TeacherSessions>(TeacherSessions.Failed("Sign in as a teacher."))
             } else {
-                0f
+                flow<TeacherSessions> {
+                    while (true) {
+                        val result: TeacherSessions = try {
+                            requireCurrentTeacher()
+                            TeacherSessions.Loaded(attendanceRepository.getSessionState(sessionId))
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            TeacherSessions.Failed(sessionError(error))
+                        }
+                        emit(result)
+                        delay(10_000)
+                    }
+                }
             }
-
-            StudentReportItem(
-                studentId = profile.studentId,
-                attendanceReferences = studentIds,
-                name = user.name,
-                departmentId = profile.departmentId ?: "",
-                semester = profile.semester,
-                year = profile.year,
-                attendancePercentage = percentage,
-                presentCount = presentCount,
-                totalSessions = effectiveTotalSessions
-            )
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private fun isSessionTrulyActive(session: Session): Boolean {
-        if (!session.isActive) return false
-        val now = System.currentTimeMillis()
-        val expiryTime = session.date + (session.durationMinutes.toLong() * 60 * 1000)
-        return now < expiryTime
+    fun observeCredential(sessionId: String, refreshes: ReceiveChannel<Int>): Flow<TeacherCredential> =
+        observeTeacherCredential(refreshes, SystemClock::elapsedRealtime) { expectedGeneration ->
+            requireCurrentTeacher()
+            attendanceRepository.getDisplayCredential(sessionId, expectedGeneration)
+        }
+
+    suspend fun createProjection(sessionId: String): ProjectorPairing {
+        requireCurrentTeacher()
+        return attendanceRepository.createProjection(sessionId)
     }
 
-    val activeSession: StateFlow<Session?> = combine(
-        attendanceRepository.getAllSessions(),
-        teacherSchedules
-    ) { sessions, schedules ->
-        val teacherScheduleIds = schedules.map { it.scheduleId }.toSet()
-        sessions.filter { 
-            it.isActive && 
-            it.scheduleId in teacherScheduleIds && 
-            isSessionTrulyActive(it) 
-        }.sortedByDescending { it.date }
-            .firstOrNull()
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    suspend fun revokeProjection(sessionId: String) {
+        requireCurrentTeacher()
+        attendanceRepository.revokeProjection(sessionId)
+    }
 
-    val activeSessionAttendanceCount: StateFlow<Int> = activeSession
-        .flatMapLatest { session ->
-            if (session == null) flowOf(emptyList())
-            else attendanceRepository.getAttendanceBySession(session.id)
-        }
-        .map { it.size }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    private var pendingStart: SessionStartAttempt? = null
 
     fun startSession(scheduleId: String, durationMinutes: Int = 15, maxStudents: Int = 0) {
-        viewModelScope.launch {
-            _uiState.value = TeacherUiState.Loading
-            try {
-                // 1. Deactivate any existing active sessions
-                attendanceRepository.deactivateAllSessions()
-
-                // 2. Create the new session
-                val session = Session(
-                    id = "",
-                    scheduleId = scheduleId,
-                    qrCode = (100000..999999).random().toString(),
-                    date = System.currentTimeMillis(),
-                    isActive = true,
-                    durationMinutes = durationMinutes,
-                    maxStudents = maxStudents
-                )
-                val sessionId = attendanceRepository.insertSession(session)
-                _uiState.value = TeacherUiState.Success("Session started successfully", sessionId)
-            } catch (e: Exception) {
-                android.util.Log.e("TeacherVM", "Start session failed", e)
-                _uiState.value = TeacherUiState.Error(e.message ?: "Failed to start session")
-            }
+        if (_uiState.value is TeacherUiState.Loading) return
+        val attempt = pendingStart?.takeIf { it.matches(scheduleId, durationMinutes, maxStudents) }
+            ?: SessionStartAttempt(scheduleId, durationMinutes, maxStudents, UUID.randomUUID().toString())
+        pendingStart = attempt
+        changeSession {
+            val result = attendanceRepository.startSession(scheduleId, attempt.requestId, durationMinutes, maxStudents)
+            pendingStart = null
+            TeacherUiState.Success("Session loaded", result.session.id)
         }
     }
 
     fun stopSession(sessionId: String) {
+        if (_uiState.value is TeacherUiState.Loading) return
+        changeSession {
+            val result = attendanceRepository.closeSession(sessionId)
+            TeacherUiState.Finished(sessionId, checkNotNull(result.session.status))
+        }
+    }
+
+    private fun changeSession(operation: suspend () -> TeacherUiState) {
+        val activeUid = authUid.value
+        if (activeUid.isNullOrBlank()) {
+            _uiState.value = TeacherUiState.Error("Sign in as a teacher.")
+            return
+        }
+        _uiState.value = TeacherUiState.Loading
         viewModelScope.launch {
             try {
-                // Use the active session if it matches, otherwise try to find it
-                val session = activeSession.value?.takeIf { it.id == sessionId }
-                
-                if (session != null) {
-                    val updatedSession = session.copy(isActive = false)
-                    attendanceRepository.insertSession(updatedSession)
-                } else {
-                    attendanceRepository.deactivateAllSessions()
+                requireCurrentTeacher()
+                val nextState = operation()
+                if (authUid.value == activeUid) {
+                    _uiState.value = nextState
+                    sessionRefresh.update { it + 1 }
+                    reportLoader.refresh()
                 }
-                _uiState.value = TeacherUiState.Success("Session stopped")
-            } catch (e: Exception) {
-                android.util.Log.e("TeacherVM", "Stop session failed", e)
-                _uiState.value = TeacherUiState.Error(e.message ?: "Failed to stop session")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (authUid.value == activeUid) {
+                    _uiState.value = TeacherUiState.Error(sessionError(error))
+                }
             }
         }
     }
 
-    fun getAttendanceForSession(sessionId: String): Flow<List<SessionStudentReport>> {
-        if (sessionId.isBlank()) return flowOf(emptyList())
-        
-        return combine(
-            attendanceRepository.getAllSessions(),
-            teacherSchedules,
-            userRepository.getUsersByRole(Role.student),
-            userRepository.getAllStudentProfiles(),
-            combine(attendanceRepository.getAttendanceBySession(sessionId), departments) { r, d -> Pair(r, d) }
-        ) { sessions, schedules, allStudents, profiles, recordsDeptPair ->
-            val (records, deptList) = recordsDeptPair
-            val session = sessions.find { it.id == sessionId } ?: return@combine emptyList()
-            val schedule = schedules.find { it.scheduleId == session.scheduleId } ?: return@combine emptyList()
-            
-            val scheduleYear = schedule.year.filter { it.isDigit() }
-            val scheduleSem = schedule.semester.filter { it.isDigit() }
-            val scheduleDeptId = schedule.departmentId.trim()
-
-            // Filter students who should be in this session
-            val relevantStudents = allStudents.filter { user ->
-                val profile = profiles.find { it.userId == user.id } ?: return@filter false
-                
-                val studentYear = profile.year.filter { it.isDigit() }
-                val studentSem = profile.semester.filter { it.isDigit() }
-                val studentDeptId = profile.departmentId?.trim() ?: ""
-
-                val yearMatch = studentYear == scheduleYear || profile.year.trim().equals(schedule.year.trim(), ignoreCase = true)
-                val semMatch = studentSem == scheduleSem || profile.semester.trim().equals(schedule.semester.trim(), ignoreCase = true)
-                val deptMatch = scheduleDeptId.equals(studentDeptId, ignoreCase = true) || 
-                               deptList.find { it.id == scheduleDeptId }?.name?.equals(studentDeptId, ignoreCase = true) == true ||
-                               deptList.find { it.id == studentDeptId }?.name?.equals(scheduleDeptId, ignoreCase = true) == true
-                
-                yearMatch && semMatch && deptMatch
-            }
-
-            relevantStudents.map { student ->
-                // Sort records by timestamp to always get the latest update if duplicates exist
-                val references = profiles.attendanceReferences(student.id)
-                val record = records.filter { it.studentId in references }.latestBySession().firstOrNull()
-                SessionStudentReport(
-                    studentId = student.id,
-                    name = student.name,
-                    status = record?.status ?: AttendanceStatus.Absent,
-                    time = record?.let { 
-                        try {
-                            SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(it.timestamp))
-                        } catch (e: Exception) { "--:--" }
-                    } ?: "--:--"
-                )
-            }.sortedBy { it.name }
+    private fun requireCurrentTeacher() {
+        check(!authUid.value.isNullOrBlank()) {
+            "Sign in as a teacher."
         }
     }
 
-    fun updateAttendanceStatus(sessionId: String, studentId: String, status: AttendanceStatus) {
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            try {
-                // Query the repository directly for the latest session attendance to avoid stale or uninitialized state
-                val records = attendanceRepository.getAttendanceBySession(sessionId).first()
-                val profiles = userRepository.getAllStudentProfiles().first()
-                val references = profiles.attendanceReferences(studentId)
-                val existing = records.filter { it.studentId in references }.latestBySession().firstOrNull()
-                
-                if (existing != null) {
-                    // Update existing record
-                    attendanceRepository.markAttendance(existing.copy(
-                        status = status,
-                        timestamp = System.currentTimeMillis()
-                    ))
-                } else {
-                    // Create new record if one doesn't exist (e.g. marking an Absent student as Present/Permission)
-                    val newRecord = Attendance(
-                        id = UUID.randomUUID().toString(),
-                        studentId = studentId,
-                        sessionId = sessionId,
-                        status = status,
-                        timestamp = System.currentTimeMillis()
-                    )
-                    attendanceRepository.markAttendance(newRecord)
-                }
-            } catch (e: Exception) {
-                android.util.Log.e("TeacherVM", "Failed to update status: ${e.message}")
-            }
-        }
+    private fun sessionError(error: Exception): String = when (error) {
+        is IOException -> "Could not reach the session service. Check your connection and retry."
+        is IllegalStateException -> error.message ?: "The session is unavailable."
+        else -> "Unable to load or update the session."
     }
 
     fun getCourseNameByScheduleIdFlow(scheduleId: String): Flow<String> {
@@ -346,47 +216,17 @@ class TeacherViewModel(
         return if (schedule != null) getDeptName(schedule.departmentId) else scheduleId
     }
 
-    fun getStudentsForCourse(courseId: String): Flow<List<User>> {
-        return academicRepository.getCourseById(courseId).flatMapLatest { course ->
-            if (course == null) flowOf(emptyList())
-            else {
-                userRepository.getUsersByRole(Role.student).map { students ->
-                    students.filter { it.id.isNotBlank() }
-                }
-            }
-        }
-    }
-
     fun resetState() {
         _uiState.value = TeacherUiState.Idle
     }
 
     init {
         checkNewSchedules()
-        monitorSessionCapacity()
-        monitorSessionTimeout()
-    }
-
-    private fun monitorSessionTimeout() {
         viewModelScope.launch {
-            while (true) {
-                val currentActive = activeSession.value
-                if (currentActive != null && !isSessionTrulyActive(currentActive)) {
-                    stopSession(currentActive.id)
-                }
-                kotlinx.coroutines.delay(30000) // Check every 30 seconds
-            }
-        }
-    }
-
-    private fun monitorSessionCapacity() {
-        viewModelScope.launch {
-            combine(activeSession, activeSessionAttendanceCount) { session, count ->
-                Pair(session, count)
-            }.collect { (session, count) ->
-                if (session != null && session.isActive && session.maxStudents > 0 && count >= session.maxStudents) {
-                    stopSession(session.id)
-                }
+            authUid.drop(1).collect {
+                pendingStart = null
+                _uiState.value = TeacherUiState.Idle
+                reportLoader.reset()
             }
         }
     }
@@ -394,33 +234,33 @@ class TeacherViewModel(
     private fun checkNewSchedules() {
         viewModelScope.launch {
             try {
-                // Use collectLatest to respond to the first emission without hanging indefinitely if empty
-                teacherSchedules.collectLatest { schedules ->
-                    if (schedules.isNotEmpty() && currentUserId.isNotEmpty()) {
-                        // Only notify if no "New Course Assigned" notification exists yet
-                        val notificationId = "COURSE_ASSIGNED_${currentUserId}"
-                        val existing = notificationRepository.getNotificationsByUser(currentUserId).first()
-                        val alreadyNotified = existing.any { it.id == notificationId || it.title == "New Course Assigned" }
-                        
-                        if (!alreadyNotified) {
-                            notificationRepository.insertNotification(
-                                Notification(
-                                    id = notificationId,
-                                    userId = currentUserId,
-                                    title = "New Course Assigned",
-                                    message = "You have ${schedules.size} courses assigned for the current semester.",
-                                    type = "info",
-                                    isRead = false,
-                                    createdAt = System.currentTimeMillis()
+                combine(authUid, teacherSchedules) { uid, schedules -> uid to schedules }
+                    .collectLatest { (uid, schedules) ->
+                        if (!uid.isNullOrBlank() && schedules.isNotEmpty()) {
+                            // Only notify if no "New Course Assigned" notification exists yet
+                            val notificationId = "COURSE_ASSIGNED_$uid"
+                            val existing = notificationRepository.getNotificationsByUser(uid).first()
+                            val alreadyNotified = existing.any { it.id == notificationId || it.title == "New Course Assigned" }
+
+                            if (!alreadyNotified) {
+                                notificationRepository.insertNotification(
+                                    Notification(
+                                        id = notificationId,
+                                        userId = uid,
+                                        title = "New Course Assigned",
+                                        message = "You have ${schedules.size} courses assigned for the current semester.",
+                                        type = "info",
+                                        isRead = false,
+                                        createdAt = System.currentTimeMillis()
+                                    )
                                 )
-                            )
+                            }
                         }
-                        // We found schedules and handled notification, can stop collecting
-                        return@collectLatest 
                     }
-                }
-            } catch (e: Exception) {
-                android.util.Log.e("TeacherVM", "Error in checkNewSchedules", e)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                android.util.Log.w("TeacherVM", "Schedule notification unavailable")
             }
         }
     }
@@ -439,4 +279,20 @@ sealed class TeacherUiState {
     object Loading : TeacherUiState()
     data class Success(val message: String, val sessionId: String = "") : TeacherUiState()
     data class Error(val message: String) : TeacherUiState()
+    data class Finished(val sessionId: String, val status: SessionStatus) : TeacherUiState()
+}
+sealed interface TeacherSessions {
+    data object Loading : TeacherSessions
+    data class Loaded(val sessions: List<TimedSession>) : TeacherSessions
+    data class Failed(val message: String) : TeacherSessions
+}
+
+internal data class SessionStartAttempt(
+    val scheduleId: String,
+    val durationMinutes: Int,
+    val maxStudents: Int,
+    val requestId: String
+) {
+    fun matches(scheduleId: String, durationMinutes: Int, maxStudents: Int): Boolean =
+        this.scheduleId == scheduleId && this.durationMinutes == durationMinutes && this.maxStudents == maxStudents
 }
