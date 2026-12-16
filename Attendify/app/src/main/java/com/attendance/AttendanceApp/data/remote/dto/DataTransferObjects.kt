@@ -18,7 +18,8 @@ data class CourseDto(
     val name: String = "",
     val departmentId: String = "",
     val year: String = "",
-    val semester: String = ""
+    val semester: String = "",
+    val academicVersion: Long? = null
 )
 
 data class SectionDto(
@@ -53,7 +54,11 @@ data class ScheduleDto(
     val semester: String = "",
     val dayOfWeek: String = "",
     val startTime: String = "",
-    val endTime: String = ""
+    val endTime: String = "",
+    val teacherUid: String? = null,
+    val academicPeriodId: String? = null,
+    val sectionId: String? = null,
+    val status: String? = null
 )
 
 data class SessionDto(
@@ -63,15 +68,21 @@ data class SessionDto(
     val date: Long = 0L,
     val isActive: Boolean = true,
     val durationMinutes: Int = 15,
-    val maxStudents: Int = 0
+    val maxStudents: Int = 0,
+    val teacherUid: String? = null,
+    val expiresAt: Long? = null,
+    val status: String? = null,
+    val courseId: String? = null
 )
 
 data class AttendanceDto(
     val id: String = "",
     val studentId: String = "",
     val sessionId: String = "",
-    val status: String = "", // Present, Absent
-    val timestamp: Long = 0L
+    val status: String = "", // Present, Absent, Permission
+    val timestamp: Long = 0L,
+    val studentUid: String? = null,
+    val courseId: String? = null
 )
 
 data class NotificationDto(

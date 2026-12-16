@@ -5,19 +5,23 @@ import com.attendance.attendanceapp.data.remote.dto.*
 import com.attendance.attendanceapp.domain.model.*
 
 // --- User Mappers ---
+private fun <T : Enum<T>> parseEnum(values: List<T>, value: String): T =
+    requireNotNull(values.firstOrNull { it.name.equals(value.trim(), ignoreCase = true) }) {
+        "Unsupported enumeration value"
+    }
+
 fun UserEntity.toDomain(): User = User(
     id = id,
     name = name,
     email = email,
-    role = try { Role.valueOf(role.lowercase()) } catch(e: Exception) { Role.student },
-    status = try { UserStatus.valueOf(status.lowercase()) } catch(e: Exception) { UserStatus.pending }
+    role = parseEnum(Role.entries, role),
+    status = parseEnum(UserStatus.entries, status)
 )
 
 fun User.toEntity(): UserEntity = UserEntity(
     id = id,
     name = name,
     email = email,
-    password = "", // Managed via Auth
     role = role.name,
     status = status.name
 )
@@ -26,8 +30,8 @@ fun UserDto.toDomain(): User = User(
     id = id,
     name = name,
     email = email,
-    role = try { Role.valueOf(role.lowercase()) } catch(e: Exception) { Role.student },
-    status = try { UserStatus.valueOf(status.lowercase()) } catch(e: Exception) { UserStatus.pending }
+    role = parseEnum(Role.entries, role),
+    status = parseEnum(UserStatus.entries, status)
 )
 
 fun User.toDto(): UserDto = UserDto(
@@ -44,7 +48,7 @@ fun AttendanceEntity.toDomain(): Attendance = Attendance(
     studentId = studentId,
     sessionId = sessionId,
     timestamp = timestamp,
-    status = try { AttendanceStatus.valueOf(status) } catch(e: Exception) { AttendanceStatus.Absent }
+    status = parseEnum(AttendanceStatus.entries, status)
 )
 
 fun Attendance.toEntity(): AttendanceEntity = AttendanceEntity(
@@ -55,13 +59,20 @@ fun Attendance.toEntity(): AttendanceEntity = AttendanceEntity(
     timestamp = timestamp
 )
 
-fun AttendanceDto.toDomain(): Attendance = Attendance(
-    id = id,
-    studentId = studentId,
-    sessionId = sessionId,
-    status = try { AttendanceStatus.valueOf(status) } catch(e: Exception) { AttendanceStatus.Absent },
-    timestamp = timestamp
-)
+fun AttendanceDto.toDomain(): Attendance {
+    require(studentUid == null || studentUid == studentId) { "Conflicting attendance student identity" }
+    require(id.isNotBlank() && studentId.isNotBlank() && sessionId.isNotBlank() && timestamp > 0) {
+        "Attendance record has missing or invalid required fields"
+    }
+    return Attendance(
+        id = id,
+        studentId = studentId,
+        sessionId = sessionId,
+        status = parseEnum(AttendanceStatus.entries, status),
+        timestamp = timestamp,
+        courseId = courseId
+    )
+}
 
 fun Attendance.toDto(): AttendanceDto = AttendanceDto(
     id = id,
@@ -99,7 +110,11 @@ fun SessionDto.toDomain(): Session = Session(
     date = date,
     isActive = isActive,
     durationMinutes = durationMinutes,
-    maxStudents = maxStudents
+    maxStudents = maxStudents,
+    teacherUid = teacherUid,
+    expiresAt = expiresAt,
+    status = status?.let(SessionStatus::valueOf),
+    courseId = courseId
 )
 
 fun Session.toDto(): SessionDto = SessionDto(
@@ -109,7 +124,11 @@ fun Session.toDto(): SessionDto = SessionDto(
     date = date,
     isActive = isActive,
     durationMinutes = durationMinutes,
-    maxStudents = maxStudents
+    maxStudents = maxStudents,
+    teacherUid = teacherUid,
+    expiresAt = expiresAt,
+    status = status?.name,
+    courseId = courseId
 )
 
 // --- Course Mappers ---
@@ -253,17 +272,22 @@ fun Schedule.toEntity(): ScheduleEntity = ScheduleEntity(
     endTime = endTime
 )
 
-fun ScheduleDto.toDomain(): Schedule = Schedule(
-    scheduleId = scheduleId,
-    courseId = courseId,
-    teacherId = teacherId,
-    departmentId = departmentId,
-    year = year,
-    semester = semester,
-    dayOfWeek = dayOfWeek,
-    startTime = startTime,
-    endTime = endTime
-)
+fun ScheduleDto.toDomain(): Schedule {
+    require(teacherUid == null || teacherUid == teacherId) { "Conflicting schedule teacher identity" }
+    return Schedule(
+        scheduleId = scheduleId,
+        courseId = courseId,
+        teacherId = teacherId,
+        departmentId = departmentId,
+        year = year,
+        semester = semester,
+        dayOfWeek = dayOfWeek,
+        startTime = startTime,
+        endTime = endTime,
+        academicPeriodId = academicPeriodId,
+        sectionId = sectionId
+    )
+}
 
 fun Schedule.toDto(): ScheduleDto = ScheduleDto(
     scheduleId = scheduleId,

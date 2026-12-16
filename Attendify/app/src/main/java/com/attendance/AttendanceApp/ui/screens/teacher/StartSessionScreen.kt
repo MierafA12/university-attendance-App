@@ -9,6 +9,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -28,14 +29,12 @@ fun StartSessionScreen(
     val schoolColor = Color(0xFF006064)
     
     val allSchedules by viewModel.schedulesWithDetails.collectAsState()
-    val todaySchedules by viewModel.todaySchedules.collectAsState()
-    val activeSession by viewModel.activeSession.collectAsState()
     val uiState by viewModel.uiState
     
-    var selectedScheduleId by remember { mutableStateOf("") }
+    var selectedScheduleId by rememberSaveable { mutableStateOf("") }
     var scheduleExpanded by remember { mutableStateOf(false) }
-    var durationMinutes by remember { mutableStateOf(15f) }
-    var maxStudents by remember { mutableStateOf(0f) }
+    var durationMinutes by rememberSaveable { mutableStateOf(15f) }
+    var maxStudents by rememberSaveable { mutableStateOf(0f) }
     
     val scheduleNames = allSchedules.map { "${it.courseName} (${it.schedule.startTime} - ${it.schedule.dayOfWeek})" }
 
@@ -110,8 +109,8 @@ fun StartSessionScreen(
                     Slider(
                         value = durationMinutes,
                         onValueChange = { durationMinutes = it },
-                        valueRange = 1f..500f,
-                        steps = 499,
+                        valueRange = 1f..120f,
+                        steps = 118,
                         colors = SliderDefaults.colors(
                             thumbColor = schoolColor,
                             activeTrackColor = schoolColor,
@@ -124,7 +123,7 @@ fun StartSessionScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text("1m", fontSize = 12.sp, color = Color.Gray)
-                        Text("500m", fontSize = 12.sp, color = Color.Gray)
+                        Text("120m", fontSize = 12.sp, color = Color.Gray)
                     }
 
                     Spacer(modifier = Modifier.height(24.dp))
@@ -176,7 +175,7 @@ fun StartSessionScreen(
                         enabled = selectedScheduleId.isNotEmpty() && uiState !is TeacherUiState.Loading
                     ) {
                         if (uiState is TeacherUiState.Loading) {
-                            CircularProgressIndicator(color = Color.White, modifier = Modifier.size(24.dp))
+                            Text("Starting session…", color = Color.White)
                         } else {
                             Text("Generate QR Code", fontSize = 18.sp, fontWeight = FontWeight.Bold)
                         }
