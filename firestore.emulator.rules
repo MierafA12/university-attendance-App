@@ -39,18 +39,17 @@ service cloud.firestore {
         course.departmentId == get(path).data.departmentId;
     }
 
-    function ownsSession(scheduleId) {
-      let path = /databases/$(database)/documents/schedules/$(scheduleId);
-      return exists(path) && get(path).data.teacherId == request.auth.uid;
-    }
-
     function ownsAttendanceSession(sessionId) {
       let path = /databases/$(database)/documents/attendance_sessions/$(sessionId);
-      return exists(path) && ownsSession(get(path).data.scheduleId);
+      return exists(path) && get(path).data.lifecycleVersion == 1 && get(path).data.teacherUid == request.auth.uid;
     }
 
     match /users/{uid} {
-      allow get: if self(uid) || admin();
+      allow get: if admin() || (self(uid) && (
+        !exists(userPath()) ||
+        (resource.data.id == uid && resource.data.role in ['admin', 'teacher', 'student'] &&
+          resource.data.status in ['active', 'pending', 'inactive'])
+      ));
       allow list: if admin();
       allow update: if self(uid) && activeRole(['admin', 'teacher', 'student']) &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name']) &&
@@ -78,21 +77,48 @@ service cloud.firestore {
         (activeRole(['student']) && studentCohort(resource.data));
     }
 
+    match /{catalog}/{id} {
+      allow read: if catalog in ['academic_years', 'semesters', 'academic_periods', 'course_sections'] && admin();
+    }
+
+    match /student_course_enrollments/{id} {
+      allow read: if admin() ||
+        (activeRole(['student']) && resource.data.studentUid == request.auth.uid);
+    }
+
+    match /teacher_course_assignments/{id} {
+      allow read: if admin() ||
+        (activeRole(['teacher']) && resource.data.teacherUid == request.auth.uid);
+    }
+
     match /schedules/{scheduleId} {
       allow read: if admin() ||
-        (activeRole(['teacher']) && resource.data.teacherId == request.auth.uid) ||
+        (activeRole(['teacher']) && resource.data.teacherUid == request.auth.uid) ||
         (activeRole(['student']) && studentCohort(resource.data));
+    }
+
+    match /attendance_projections/{sessionId} {
+      allow read, write: if false;
+    }
+
+    match /attendance_receipt_proofs/{recordId} {
+      allow read, write: if false;
+    }
+
+    match /attendance_credentials/{sessionId} {
+      allow read, write: if false;
     }
 
     match /attendance_sessions/{sessionId} {
       allow read: if admin() ||
-        (activeRole(['teacher']) && ownsSession(resource.data.scheduleId));
+        (activeRole(['teacher']) && resource.data.lifecycleVersion == 1 &&
+          resource.data.teacherUid == request.auth.uid);
     }
 
     match /attendance_records/{recordId} {
       allow read: if admin() ||
         (activeRole(['teacher']) && ownsAttendanceSession(resource.data.sessionId)) ||
-        (activeRole(['student']) && resource.data.studentId == request.auth.uid);
+        (activeRole(['student']) && resource.data.studentUid == request.auth.uid);
     }
 
     match /notifications/{notificationId} {
@@ -103,6 +129,17 @@ service cloud.firestore {
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead']) &&
         request.resource.data.isRead == true;
     }
+
+    match /teacher_provisioning/{jobId} {
+      allow read, write: if false;
+    }
+
+    match /teacher_identity_keys/{keyId} {
+      allow read, write: if false;
+    }
+
+    match /attendance_corrections/{id} { allow read, write: if false; }
+    match /schedule_locks/{id} { allow read, write: if false; }
 
     match /{document=**} {
       allow read, write: if false;

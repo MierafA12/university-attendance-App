@@ -42,7 +42,7 @@ fun TeacherDashboard(
 
     val currentUser by viewModel.currentUser.collectAsState()
     val todaySchedules by viewModel.todaySchedules.collectAsState()
-    val activeSession by viewModel.activeSession.collectAsState()
+    val liveSessions by viewModel.liveSessions.collectAsState()
 
     Scaffold(
         bottomBar = {
@@ -111,7 +111,12 @@ fun TeacherDashboard(
 
             // Main content
             Column(modifier = Modifier.padding(20.dp)) {
-                if (activeSession != null) {
+                val live = liveSessions
+                if (live is TeacherSessions.Failed) {
+                    Text(live.message, color = MaterialTheme.colorScheme.error)
+                }
+                (live as? TeacherSessions.Loaded)?.sessions.orEmpty().forEach { timed ->
+                    val activeSession = timed.session
                     // Active Class Card
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -125,14 +130,14 @@ fun TeacherDashboard(
                                 Text(text = "Ongoing Session", color = schoolColor, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             }
                             Spacer(modifier = Modifier.height(12.dp))
-                            val courseName by viewModel.getCourseNameByScheduleIdFlow(activeSession?.scheduleId ?: "").collectAsState(initial = "Loading Course...")
+                            val courseName by viewModel.getCourseNameByScheduleIdFlow(activeSession.scheduleId).collectAsState(initial = "Loading Course...")
                             Text(text = courseName, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = schoolColor)
-                            Text(text = "Date: ${SimpleDateFormat("MMM dd, yyyy", Locale.getDefault()).format(Date(activeSession?.date ?: 0))}", fontSize = 14.sp, color = schoolColor.copy(alpha = 0.7f))
+                            Text(text = "Date: ${SimpleDateFormat("MMM dd, yyyy", Locale.getDefault()).format(Date(activeSession.date))}", fontSize = 14.sp, color = schoolColor.copy(alpha = 0.7f))
                             
                             Spacer(modifier = Modifier.height(20.dp))
                             
                             Button(
-                                onClick = { activeSession?.let { onViewLiveSession(it.id) } },
+                                onClick = { onViewLiveSession(activeSession.id) },
                                 modifier = Modifier.fillMaxWidth(),
                                 colors = ButtonDefaults.buttonColors(containerColor = schoolColor),
                                 shape = RoundedCornerShape(12.dp)
